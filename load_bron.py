@@ -19,6 +19,7 @@ Differences from the CSVs:
   names (none of them are used in the analysis).
 """
 
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -203,3 +204,31 @@ def nwb_streets(base="2023-2025", municipality="Amsterdam"):
         frames.append(w[["WVK_ID", "STT_NAAM"]].assign(year=int(folder.name[-4:])))
     return pd.concat(frames, ignore_index=True).rename(
         columns={"WVK_ID": "road_segment_id", "STT_NAAM": "street_name"})
+
+
+def nwb_lines(folder, wvk_ids):
+    """Road segment ID -> (n, 2) array of RD New x/y vertices, from ``wegvakgeografie.shp``.
+
+    Reads the shapefile directly (no geopandas needed). Only the year folders that ship the
+    shapefile can be used (2023 and 2025). The .dbf has one field, FK_VELD1 = the road segment ID
+    padded to 10 digits followed by its start date; record i of the .dbf is shape i of the .shp.
+    """
+    base = Path(folder) / "Netwerkgegevens" / "wegvakgeografie"
+    with open(f"{base}.dbf", "rb") as f:
+        n, header_len, rec_len = struct.unpack("<IHH", f.read(12)[4:12])
+    dbf = np.memmap(f"{base}.dbf", dtype="S1", mode="r", offset=header_len, shape=(n, rec_len))
+    ids = dbf[:, 1:11].copy().view("S10").ravel().astype(np.int64)   # byte 0 is the deletion flag
+    wanted = np.flatnonzero(np.isin(ids, np.asarray(list(wvk_ids), dtype=np.int64)))
+
+    shx = np.memmap(f"{base}.shx", dtype=">i4", mode="r", offset=100, shape=(n, 2))  # offset, length
+    shp = np.memmap(f"{base}.shp", dtype="u1", mode="r")
+    lines = {}
+    for i in wanted:
+        start = int(shx[i, 0]) * 2 + 8                     # offsets are in 16-bit words; skip record header
+        shape_type, = struct.unpack_from("<i", shp, start)
+        if shape_type == 0:                                # null shape
+            continue
+        n_parts, n_points = struct.unpack_from("<ii", shp, start + 36)
+        xy = np.frombuffer(shp, "<f8", count=2 * n_points, offset=start + 44 + 4 * n_parts)
+        lines[int(ids[i])] = xy.reshape(-1, 2).copy()
+    return lines
